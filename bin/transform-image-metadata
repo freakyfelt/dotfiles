@@ -4,22 +4,41 @@
  * bin/transform-image-metadata
  * 
  * Transforms ImageMagick JSON metadata into a simplified format.
- * Usage: ./bin/transform-image-metadata path/to/image.json
+ * Usage: ./bin/transform-image-metadata path/to/image1.json path/to/image2.json ...
  * Emits transformed JSON to STDOUT, logs to STDERR.
  */
 
 const fs = require('fs/promises');
+const { setTimeout: sleep } = require('timers/promises');
 const path = require('path');
 const os = require('os');
 const { DatabaseSync } = require('node:sqlite');
 
 const CACHE_DB_PATH = path.join(os.homedir(), '.image-metadata-cache.db');
+const SLEEP_TIME_MS = 5000;
+
+async function main() {
+  const files = process.argv.slice(2);
+  if (files.length === 0) {
+    console.error('Usage: transform-image-metadata <json-path> [<json-path> ...]');
+    process.exit(1);
+  }
+
+  const results = [];
+  for (let i = 0; i < files.length; i++) {
+    const result = await processFile(files[i]);
+    if (result) {
+      results.push(result);
+    }
+  }
+
+  process.stdout.write(JSON.stringify(results, null, 2) + '\n');
+}
 
 // Initialize SQLite Cache
 let db;
 try {
   db = new DatabaseSync(CACHE_DB_PATH);
-  // Check if the old schema exists and drop it if necessary
   const tableInfo = db.prepare("PRAGMA table_info(geocoding_cache)").all();
   if (tableInfo.length > 0 && !tableInfo.some(c => c.name === 'lat')) {
     db.exec("DROP TABLE geocoding_cache");
@@ -36,13 +55,7 @@ try {
   process.stderr.write(`Warning: Failed to initialize SQLite cache: ${e.message}\n`);
 }
 
-async function main() {
-  const jsonPath = process.argv[2];
-  if (!jsonPath) {
-    console.error('Usage: transform-image-metadata <json-path>');
-    process.exit(1);
-  }
-
+async function processFile(jsonPath) {
   const ext = path.extname(jsonPath);
   const baseName = path.basename(jsonPath, ext);
 
@@ -115,11 +128,10 @@ async function main() {
       description
     };
 
-    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
-
+    return result;
   } catch (error) {
-    console.error(`Error: ${error.message}`);
-    process.exit(1);
+    console.error(`Error processing ${jsonPath}: ${error.message}`);
+    return null;
   }
 }
 
@@ -150,6 +162,7 @@ function parseRational(str) {
 }
 
 async function reverseGeocode(lat, lng) {
+  // 2 decimal places is ~1.1km precision
   const roundedLat = parseFloat(lat.toFixed(2));
   const roundedLng = parseFloat(lng.toFixed(2));
   
@@ -173,6 +186,10 @@ async function reverseGeocode(lat, lng) {
         'Accept-Language': 'en'
       }
     });
+
+    // Sleep to respect rate limits
+    process.stderr.write(`API call made. Waiting ${SLEEP_TIME_MS}...\n`);
+    await sleep(SLEEP_TIME_MS);
 
     if (!response.ok) {
       const body = await response.text();
