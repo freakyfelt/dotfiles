@@ -7,13 +7,14 @@ set -e
 
 IMAGES=()
 OUT_DIR=""
-WATERMARK_TEXT="brucefelt.com"
+WATERMARK_TEXT=""
 CURRENT_YEAR=$(date +%Y)
 COPYRIGHT_TEXT="© $CURRENT_YEAR Bruce Felt"
 AUTHOR_NAME="Bruce Felt"
 MAX_WIDTH=""
 MAX_HEIGHT=""
 POINT_SIZE="48"
+EXPORT_METADATA=false
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -44,6 +45,10 @@ while [[ $# -gt 0 ]]; do
     --pointsize)
       POINT_SIZE="$2"
       shift 2
+      ;;
+    --export-metadata)
+      EXPORT_METADATA=true
+      shift
       ;;
     *)
       IMAGES+=("$1")
@@ -91,8 +96,16 @@ for img in "${IMAGES[@]}"; do
   filename=$(basename "$img")
   filename_no_ext="${filename%.*}"
   out_path="$OUT_DIR/$filename_no_ext.webp"
+  json_path="$OUT_DIR/$filename_no_ext.json"
 
   echo "Processing $img -> $out_path (Resize: $RESIZE_GEOM)"
+
+  # 0. Optional: Export original metadata to JSON
+  if [[ "$EXPORT_METADATA" = true ]]; then
+    echo "Exporting metadata to $json_path"
+    # Using the json: prefix is the most robust way to export metadata in ImageMagick 7
+    magick "$img" json:"$json_path"
+  fi
 
   # Build the magick command
   # -resize {GEOM} ensures it's resized to max dimension but only if larger
@@ -102,7 +115,6 @@ for img in "${IMAGES[@]}"; do
 
   # 1. Add visible watermark text if provided
   if [[ -n "$WATERMARK_TEXT" ]]; then
-    # Increased default pointsize to 48 and offset to +20+20 for 2560px images
     CMD+=(-fill "rgba(255,255,255,0.5)" -pointsize "$POINT_SIZE" -gravity SouthEast -annotate +20+20 "$WATERMARK_TEXT")
   fi
 
