@@ -9,51 +9,34 @@
  */
 
 const fs = require('fs/promises');
-const { setTimeout: sleep } = require('timers/promises');
 const path = require('path');
 const os = require('os');
-const { DatabaseSync } = require('node:sqlite');
 
-const CACHE_DB_PATH = path.join(os.homedir(), '.image-metadata-cache.db');
-const SLEEP_TIME_MS = 5000;
+const CACHE_FILE = path.join(os.homedir(), '.image-metadata-cache.json');
 
-async function main() {
-  const files = process.argv.slice(2);
-  if (files.length === 0) {
-    console.error('Usage: transform-image-metadata <json-path> [<json-path> ...]');
-    process.exit(1);
+let memoryCache = null;
+
+async function getCache() {
+  if (memoryCache) return memoryCache;
+  try {
+    const content = await fs.readFile(CACHE_FILE, 'utf8');
+    memoryCache = JSON.parse(content);
+  } catch (e) {
+    memoryCache = {};
   }
-
-  const results = [];
-  for (let i = 0; i < files.length; i++) {
-    const result = await processFile(files[i]);
-    if (result) {
-      results.push(result);
-    }
-  }
-
-  process.stdout.write(JSON.stringify(results, null, 2) + '\n');
+  return memoryCache;
 }
 
-// Initialize SQLite Cache
-let db;
-try {
-  db = new DatabaseSync(CACHE_DB_PATH);
-  const tableInfo = db.prepare("PRAGMA table_info(geocoding_cache)").all();
-  if (tableInfo.length > 0 && !tableInfo.some(c => c.name === 'lat')) {
-    db.exec("DROP TABLE geocoding_cache");
+async function saveCache() {
+  if (!memoryCache) return;
+  try {
+    await fs.writeFile(CACHE_FILE, JSON.stringify(memoryCache, null, 2));
+  } catch (e) {
+    console.error(`Failed to save cache: ${e.message}`);
   }
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS geocoding_cache (
-      lat REAL,
-      lng REAL,
-      location TEXT,
-      PRIMARY KEY (lat, lng)
-    )
-  `);
-} catch (e) {
-  process.stderr.write(`Warning: Failed to initialize SQLite cache: ${e.message}\n`);
 }
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function processFile(jsonPath) {
   const ext = path.extname(jsonPath);
@@ -135,6 +118,24 @@ async function processFile(jsonPath) {
   }
 }
 
+async function main() {
+  const files = process.argv.slice(2);
+  if (files.length === 0) {
+    console.error('Usage: transform-image-metadata <json-path> [<json-path> ...]');
+    process.exit(1);
+  }
+
+  const results = [];
+  for (let i = 0; i < files.length; i++) {
+    const result = await processFile(files[i]);
+    if (result) {
+      results.push(result);
+    }
+  }
+
+  process.stdout.write(JSON.stringify(results, null, 2) + '\n');
+}
+
 function parseCoordinates(props) {
   const latStr = props['exif:GPSLatitude'];
   const latRef = props['exif:GPSLatitudeRef'];
@@ -162,20 +163,14 @@ function parseRational(str) {
 }
 
 async function reverseGeocode(lat, lng) {
-  // 2 decimal places is ~1.1km precision
   const roundedLat = parseFloat(lat.toFixed(2));
   const roundedLng = parseFloat(lng.toFixed(2));
+  const cacheKey = `${roundedLat},${roundedLng}`;
   
-  if (db) {
-    try {
-      const row = db.prepare('SELECT location FROM geocoding_cache WHERE lat = ? AND lng = ?').get(roundedLat, roundedLng);
-      if (row) {
-        process.stderr.write(`Cache hit for ${roundedLat}, ${roundedLng}\n`);
-        return row.location;
-      }
-    } catch (e) {
-      process.stderr.write(`Cache read error: ${e.message}\n`);
-    }
+  const cache = await getCache();
+  if (cache[cacheKey]) {
+    process.stderr.write(`Cache hit for ${cacheKey}\n`);
+    return cache[cacheKey].location;
   }
 
   try {
@@ -187,9 +182,9 @@ async function reverseGeocode(lat, lng) {
       }
     });
 
-    // Sleep to respect rate limits
-    process.stderr.write(`API call made. Waiting ${SLEEP_TIME_MS}...\n`);
-    await sleep(SLEEP_TIME_MS);
+    // Sleep 5 seconds after API call to respect rate limits
+    process.stderr.write(`API call made for ${cacheKey}. Waiting 5 seconds...\n`);
+    await sleep(5000);
 
     if (!response.ok) {
       const body = await response.text();
@@ -200,23 +195,34 @@ async function reverseGeocode(lat, lng) {
     const data = await response.json();
     if (data && data.address) {
       const city = data.address.city || data.address.town || data.address.village || data.address.suburb;
+      const state = data.address.state;
       const country = data.address.country;
       const landmark = data.address.amenity || data.address.landmark || data.address.historic;
       
-      let result = null;
-      if (landmark && city && country) result = `${landmark}, ${city}, ${country}`;
-      else if (city && country) result = `${city}, ${country}`;
-      else if (country) result = country;
-      else result = data.display_name || null;
+      let locationParts = [];
+      if (landmark) locationParts.push(landmark);
+      if (city) locationParts.push(city);
+      if (state) locationParts.push(state);
+      if (country) locationParts.push(country);
 
-      if (result && db) {
-        try {
-          db.prepare('INSERT OR REPLACE INTO geocoding_cache (lat, lng, location) VALUES (?, ?, ?)').run(roundedLat, roundedLng, result);
-        } catch (e) {
-          process.stderr.write(`Cache write error: ${e.message}\n`);
-        }
+      let location = locationParts.length > 0 ? locationParts.join(', ') : (data.display_name || null);
+
+      if (location) {
+        cache[cacheKey] = {
+          location,
+          address: {
+            landmark: landmark || null,
+            city: city || null,
+            state: state || null,
+            country: country || null
+          },
+          lat: roundedLat,
+          lng: roundedLng,
+          timestamp: new Date().toISOString()
+        };
+        await saveCache();
       }
-      return result;
+      return location;
     }
     return data.display_name || null;
   } catch (error) {
