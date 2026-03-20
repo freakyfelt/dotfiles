@@ -1,0 +1,238 @@
+#!/usr/bin/env node
+
+/**
+ * bin/transform-image-metadata
+ * 
+ * Transforms ImageMagick JSON metadata into a simplified format.
+ * Usage: ./bin/transform-image-metadata path/to/image1.json path/to/image2.json ...
+ * Emits transformed JSON to STDOUT, logs to STDERR.
+ */
+
+const fs = require('fs/promises');
+const path = require('path');
+const os = require('os');
+
+const CACHE_FILE = path.join(os.homedir(), '.image-metadata-cache.json');
+
+let memoryCache = null;
+
+async function getCache() {
+  if (memoryCache) return memoryCache;
+  try {
+    const content = await fs.readFile(CACHE_FILE, 'utf8');
+    memoryCache = JSON.parse(content);
+  } catch (e) {
+    memoryCache = {};
+  }
+  return memoryCache;
+}
+
+async function saveCache() {
+  if (!memoryCache) return;
+  try {
+    await fs.writeFile(CACHE_FILE, JSON.stringify(memoryCache, null, 2));
+  } catch (e) {
+    console.error(`Failed to save cache: ${e.message}`);
+  }
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function processFile(jsonPath) {
+  const ext = path.extname(jsonPath);
+  const baseName = path.basename(jsonPath, ext);
+
+  try {
+    const jsonContent = await fs.readFile(jsonPath, 'utf8');
+    const data = JSON.parse(jsonContent);
+    const imageInfo = data[0]?.image;
+
+    if (!imageInfo) {
+      throw new Error('Invalid JSON format: image info not found');
+    }
+
+    const props = imageInfo.properties || {};
+
+    // 1. createDate
+    let createDate = props['exif:DateTimeOriginal'] || props['date:create'];
+    const offset = props['exif:OffsetTimeOriginal'] || '';
+    
+    if (createDate) {
+      createDate = createDate.replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3').replace(' ', 'T');
+      if (offset && !createDate.includes('+') && !createDate.includes('Z')) {
+        createDate += offset;
+      }
+    }
+
+    // 2. originalFileName
+    const originalFileName = imageInfo.baseName || `${baseName}.webp`;
+
+    // 3. proposedFileName
+    let proposedFileName = originalFileName;
+    if (createDate) {
+      const dateMatch = createDate.match(/^(\d{4})-(\d{2})/);
+      if (dateMatch) {
+        const yearMonth = `${dateMatch[1]}-${dateMatch[2]}`;
+        proposedFileName = `${yearMonth}-${originalFileName}`;
+        if (!proposedFileName.endsWith('.webp')) {
+          proposedFileName = proposedFileName.replace(/\.[^.]+$/, '.webp');
+        }
+      }
+    }
+
+    // 4. coordinates
+    const coordinates = parseCoordinates(props);
+
+    // 5. location (reverse geocoded)
+    let location = null;
+    if (coordinates) {
+      location = await reverseGeocode(coordinates.lat, coordinates.lng);
+    }
+
+    // 6. description (bonus)
+    let description = null;
+    if (process.env.GOOGLE_API_KEY) {
+      description = await getImageDescription(jsonPath);
+    }
+
+    // 7. device
+    const device = {
+      make: props['exif:Make'] || null,
+      model: props['exif:Model'] || null
+    };
+
+    const result = {
+      createDate,
+      originalFileName,
+      proposedFileName,
+      coordinates,
+      location,
+      device,
+      description
+    };
+
+    return result;
+  } catch (error) {
+    console.error(`Error processing ${jsonPath}: ${error.message}`);
+    return null;
+  }
+}
+
+async function main() {
+  const files = process.argv.slice(2);
+  if (files.length === 0) {
+    console.error('Usage: transform-image-metadata <json-path> [<json-path> ...]');
+    process.exit(1);
+  }
+
+  const results = [];
+  for (let i = 0; i < files.length; i++) {
+    const result = await processFile(files[i]);
+    if (result) {
+      results.push(result);
+    }
+  }
+
+  process.stdout.write(JSON.stringify(results, null, 2) + '\n');
+}
+
+function parseCoordinates(props) {
+  const latStr = props['exif:GPSLatitude'];
+  const latRef = props['exif:GPSLatitudeRef'];
+  const lonStr = props['exif:GPSLongitude'];
+  const lonRef = props['exif:GPSLongitudeRef'];
+
+  if (!latStr || !lonStr) return null;
+
+  const lat = parseRational(latStr) * (latRef === 'S' ? -1 : 1);
+  const lng = parseRational(lonStr) * (lonRef === 'W' ? -1 : 1);
+
+  return { lat, lng };
+}
+
+function parseRational(str) {
+  const parts = str.split(',').map(p => {
+    const [num, den] = p.trim().split('/').map(Number);
+    return num / (den || 1);
+  });
+
+  if (parts.length === 3) {
+    return parts[0] + parts[1] / 60 + parts[2] / 3600;
+  }
+  return parts[0] || 0;
+}
+
+async function reverseGeocode(lat, lng) {
+  const roundedLat = parseFloat(lat.toFixed(2));
+  const roundedLng = parseFloat(lng.toFixed(2));
+  const cacheKey = `${roundedLat},${roundedLng}`;
+  
+  const cache = await getCache();
+  if (cache[cacheKey]) {
+    process.stderr.write(`Cache hit for ${cacheKey}\n`);
+    return cache[cacheKey].location;
+  }
+
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=10&addressdetails=1`;
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent': 'ImageMetadataTransformer/1.0 (contact: me@brucefelt.com)',
+        'Accept-Language': 'en'
+      }
+    });
+
+    // Sleep 5 seconds after API call to respect rate limits
+    process.stderr.write(`API call made for ${cacheKey}. Waiting 5 seconds...\n`);
+    await sleep(5000);
+
+    if (!response.ok) {
+      const body = await response.text();
+      console.error('Nominatim fetch failed', { status: response.status, statusText: response.statusText, body });
+      return null;
+    }
+
+    const data = await response.json();
+    if (data && data.address) {
+      const city = data.address.city || data.address.town || data.address.village || data.address.suburb;
+      const state = data.address.state;
+      const country = data.address.country;
+      const landmark = data.address.amenity || data.address.landmark || data.address.historic;
+      
+      let locationParts = [];
+      if (landmark) locationParts.push(landmark);
+      if (city) locationParts.push(city);
+      if (state) locationParts.push(state);
+      if (country) locationParts.push(country);
+
+      let location = locationParts.length > 0 ? locationParts.join(', ') : (data.display_name || null);
+
+      if (location) {
+        cache[cacheKey] = {
+          location,
+          address: {
+            landmark: landmark || null,
+            city: city || null,
+            state: state || null,
+            country: country || null
+          },
+          lat: roundedLat,
+          lng: roundedLng,
+          timestamp: new Date().toISOString()
+        };
+        await saveCache();
+      }
+      return location;
+    }
+    return data.display_name || null;
+  } catch (error) {
+    console.error(`Reverse geocoding failed: ${error.message}`);
+    return null;
+  }
+}
+
+async function getImageDescription(jsonPath) {
+  return "Description generation requires an active API call with image data.";
+}
+
+main();
